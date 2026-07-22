@@ -1,0 +1,193 @@
+-- ============================================================================
+-- SELLER PAYOUT RECONCILIATION QUERIES
+-- ============================================================================
+-- Tables: Orders, Returns, Commission_Rates, Payouts_Received
+-- ============================================================================
+
+-- ============================================================================
+-- QUERY 1: Full Reconciliation with All Joins
+-- ============================================================================
+-- Reproduces the Excel reconciliation logic at database level
+-- Joins all 4 tables, computes expected payout, and calculates variance
+
+SELECT 
+    o.order_id,
+    o.seller_id,
+    o.order_date,
+    o.category,
+    o.order_value,
+    o.shipping_fee,
+    COALESCE(r.refund_amount, 0) AS refund_amount,
+    c.commission_pct,
+    -- Expected Payout = Order Value - Commission - Shipping - Refund
+    ROUND(
+        o.order_value - (o.order_value * c.commission_pct) - o.shipping_fee - COALESCE(r.refund_amount, 0),
+        2
+    ) AS expected_payout,
+    -- Actual payout (sums all payout rows per order to catch duplicates)
+    COALESCE(SUM(p.amount_received), 0) AS amount_received,
+    -- Variance = Expected - Received (positive = short-paid, negative = overpaid)
+    ROUND(
+        COALESCE(SUM(p.amount_received), 0) - 
+        (o.order_value - (o.order_value * c.commission_pct) - o.shipping_fee - COALESCE(r.refund_amount, 0)),
+        2
+    ) AS variance,
+    -- Status classification
+    CASE 
+        WHEN COALESCE(SUM(p.amount_received), 0) = 0 THEN 'Unsettled'
+        WHEN ABS(COALESCE(SUM(p.amount_received), 0) - 
+                (o.order_value - (o.order_value * c.commission_pct) - o.shipping_fee - COALESCE(r.refund_amount, 0))) < 1 THEN 'Matched'
+        WHEN (COALESCE(SUM(p.amount_received), 0) - 
+              (o.order_value - (o.order_value * c.commission_pct) - o.shipping_fee - COALESCE(r.refund_amount, 0))) > 0 THEN 'Short-paid'
+        ELSE 'Overpaid'
+    END AS status
+FROM Orders o
+LEFT JOIN Commission_Rates c ON o.category = c.category
+LEFT JOIN Returns r ON o.order_id = r.order_id
+LEFT JOIN Payouts_Received p ON o.order_id = p.order_id
+GROUP BY o.order_id, o.seller_id, o.order_date, o.category, o.order_value, o.shipping_fee, r.refund_amount, c.commission_pct
+ORDER BY o.order_id;
+
+-- ============================================================================
+-- QUERY 2: Reconciliation Summary by Status
+-- ============================================================================
+-- Count and percentage breakdown by status
+
+WITH reconciliation AS (
+    SELECT 
+        o.order_id,
+        CASE 
+            WHEN COALESCE(SUM(p.amount_received), 0) = 0 THEN 'Unsettled'
+            WHEN ABS(COALESCE(SUM(p.amount_received), 0) - 
+                    (o.order_value - (o.order_value * c.commission_pct) - o.shipping_fee - COALESCE(r.refund_amount, 0))) < 1 THEN 'Matched'
+            WHEN (COALESCE(SUM(p.amount_received), 0) - 
+                  (o.order_value - (o.order_value * c.commission_pct) - o.shipping_fee - COALESCE(r.refund_amount, 0))) > 0 THEN 'Short-paid'
+            ELSE 'Overpaid'
+        END AS status
+    FROM Orders o
+    LEFT JOIN Commission_Rates c ON o.category = c.category
+    LEFT JOIN Returns r ON o.order_id = r.order_id
+    LEFT JOIN Payouts_Received p ON o.order_id = p.order_id
+    GROUP BY o.order_id, o.order_value, o.shipping_fee, c.commission_pct, r.refund_amount
+)
+SELECT 
+    status,
+    COUNT(*) AS order_count,
+    ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER(), 2) AS percentage,
+    SUM(COUNT(*)) OVER() AS grand_total
+FROM reconciliation
+GROUP BY status
+ORDER BY order_count DESC;
+
+-- ============================================================================
+-- QUERY 3: Top 10 Sellers by Total Variance (Largest Discrepancies)
+-- ============================================================================
+-- Ranks sellers by amount of short-paid and overpaid totals
+-- Useful for prioritizing follow-up investigations
+
+WITH reconciliation AS (
+    SELECT 
+        o.seller_id,
+        o.order_id,
+        ROUND(
+            COALESCE(SUM(p.amount_received), 0) - 
+            (o.order_value - (o.order_value * c.commission_pct) - o.shipping_fee - COALESCE(r.refund_amount, 0)),
+            2
+        ) AS variance
+    FROM Orders o
+    LEFT JOIN Commission_Rates c ON o.category = c.category
+    LEFT JOIN Returns r ON o.order_id = r.order_id
+    LEFT JOIN Payouts_Received p ON o.order_id = p.order_id
+    GROUP BY o.seller_id, o.order_id, o.order_value, o.shipping_fee, c.commission_pct, r.refund_amount
+)
+SELECT 
+    seller_id,
+    COUNT(*) AS total_orders,
+    ROUND(SUM(CASE WHEN variance > 0 THEN variance ELSE 0 END), 2) AS total_short_paid,
+    ROUND(SUM(CASE WHEN variance < -1 THEN ABS(variance) ELSE 0 END), 2) AS total_overpaid,
+    ROUND(SUM(ABS(variance)), 2) AS total_absolute_variance,
+    ROW_NUMBER() OVER (ORDER BY SUM(ABS(variance)) DESC) AS variance_rank
+FROM reconciliation
+GROUP BY seller_id
+LIMIT 10;
+
+-- ============================================================================
+-- QUERY 4: TAT Analysis (Settlement Speed)
+-- ============================================================================
+-- Calculates days between order and payout
+-- Flags orders where settlement took >7 days
+
+WITH payout_tat AS (
+    SELECT 
+        o.order_id,
+        o.seller_id,
+        o.order_date,
+        MIN(p.payout_date) AS first_payout_date,
+        DATEDIFF(MIN(p.payout_date), o.order_date) AS days_to_settle
+    FROM Orders o
+    LEFT JOIN Payouts_Received p ON o.order_id = p.order_id
+    WHERE p.payout_date IS NOT NULL
+    GROUP BY o.order_id, o.seller_id, o.order_date
+)
+SELECT 
+    CASE 
+        WHEN days_to_settle IS NULL THEN 'Unsettled'
+        WHEN days_to_settle <= 7 THEN 'On-time'
+        ELSE 'Breach'
+    END AS tat_status,
+    COUNT(*) AS order_count,
+    ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER(), 2) AS percentage,
+    ROUND(AVG(days_to_settle), 1) AS avg_days,
+    MAX(days_to_settle) AS max_days
+FROM payout_tat
+GROUP BY tat_status
+ORDER BY tat_status;
+
+-- ============================================================================
+-- QUERY 5: Duplicate Payout Detection
+-- ============================================================================
+-- Identifies orders that received multiple payouts (overpayment)
+
+SELECT 
+    o.order_id,
+    o.seller_id,
+    COUNT(p.order_id) AS payout_count,
+    ROUND(SUM(p.amount_received), 2) AS total_received,
+    GROUP_CONCAT(DATE_FORMAT(p.payout_date, '%Y-%m-%d') SEPARATOR ', ') AS payout_dates,
+    GROUP_CONCAT(ROUND(p.amount_received, 2) SEPARATOR ', ') AS individual_amounts
+FROM Orders o
+LEFT JOIN Payouts_Received p ON o.order_id = p.order_id
+GROUP BY o.order_id, o.seller_id
+HAVING COUNT(p.order_id) > 1
+ORDER BY COUNT(p.order_id) DESC, total_received DESC;
+
+-- ============================================================================
+-- QUERY 6: Category-Level Analysis
+-- ============================================================================
+-- Reconciliation breakdown by product category
+-- Shows which categories have highest variance
+
+WITH reconciliation AS (
+    SELECT 
+        o.category,
+        ROUND(
+            COALESCE(SUM(p.amount_received), 0) - 
+            (o.order_value - (o.order_value * c.commission_pct) - o.shipping_fee - COALESCE(r.refund_amount, 0)),
+            2
+        ) AS variance
+    FROM Orders o
+    LEFT JOIN Commission_Rates c ON o.category = c.category
+    LEFT JOIN Returns r ON o.order_id = r.order_id
+    LEFT JOIN Payouts_Received p ON o.order_id = p.order_id
+    GROUP BY o.category, o.order_id, o.order_value, o.shipping_fee, c.commission_pct, r.refund_amount
+)
+SELECT 
+    category,
+    COUNT(*) AS order_count,
+    ROUND(SUM(CASE WHEN ABS(variance) < 1 THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 2) AS match_percentage,
+    ROUND(SUM(CASE WHEN variance > 0 THEN variance ELSE 0 END), 2) AS total_short_paid,
+    ROUND(SUM(CASE WHEN variance < -1 THEN ABS(variance) ELSE 0 END), 2) AS total_overpaid,
+    ROUND(AVG(ABS(variance)), 2) AS avg_variance
+FROM reconciliation
+GROUP BY category
+ORDER BY total_short_paid DESC;
